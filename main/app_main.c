@@ -197,6 +197,13 @@ static void electricity_monitor_task(void *arg) {
  * ═══════════════════════════════════════════════════════════════ */
 
 void app_main(void) {
+#ifdef CONFIG_APP_DISABLE_ALL_LOGS
+    esp_log_level_set("*", ESP_LOG_NONE);
+#endif
+#ifdef CONFIG_LORAWAN_DOWNLINK_LOGS
+    esp_log_level_set("LORA_DL", ESP_LOG_INFO);
+#endif
+
     /* ── SPI CS HIGH first (bus contention prevention) ── */
     gpio_reset_pin(GPIO_NUM_41); gpio_set_direction(GPIO_NUM_41, GPIO_MODE_OUTPUT); gpio_set_level(GPIO_NUM_41, 1);
     gpio_reset_pin(GPIO_NUM_48); gpio_set_direction(GPIO_NUM_48, GPIO_MODE_OUTPUT); gpio_set_level(GPIO_NUM_48, 1);
@@ -238,8 +245,10 @@ void app_main(void) {
     setenv("TZ", "PKT-5", 1);
     tzset();
 
-    /* Reduce SPI noise */
+    /* Reduce SPI noise unless downlink-only logging is requested. */
+#ifndef CONFIG_APP_DISABLE_ALL_LOGS
     esp_log_level_set("spi", ESP_LOG_WARN);
+#endif
 
     /* SPI diagnostics mutex */
     spi_diag_init();

@@ -1,6 +1,22 @@
 menu "Application Configuration"
     # PPPoS modem config removed intentionally.
 
+    config APP_DISABLE_ALL_LOGS
+        bool "Disable all application logs"
+        default n
+        help
+            Disable ESP-IDF application logs at runtime. Select this to silence
+            application log output; bootloader logs emitted before app_main are
+            not affected. LoRaWAN downlink diagnostics can be enabled separately.
+
+    config LORAWAN_DOWNLINK_LOGS
+        bool "Enable LoRaWAN downlink diagnostic logs"
+        default n
+        help
+            Log raw downlink bytes, decoded commands, actions, and queued
+            responses. When all application logs are disabled, this option
+            enables only these downlink diagnostic logs.
+
     menu "ThingsBoard MQTT"
         config TB_SERVER
             string "ThingsBoard server hostname"

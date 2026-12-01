@@ -46,6 +46,17 @@
 #include "radio.h"
 
 static const char *TAG_LORA = "LoRaWAN";
+#define TAG_DOWNLINK "LORA_DL"
+
+#ifdef CONFIG_LORAWAN_DOWNLINK_LOGS
+#define DOWNLINK_LOGI(...) ESP_LOGI(TAG_DOWNLINK, __VA_ARGS__)
+#define DOWNLINK_LOGW(...) ESP_LOGW(TAG_DOWNLINK, __VA_ARGS__)
+#define DOWNLINK_LOGE(...) ESP_LOGE(TAG_DOWNLINK, __VA_ARGS__)
+#else
+#define DOWNLINK_LOGI(...) do {} while (0)
+#define DOWNLINK_LOGW(...) do {} while (0)
+#define DOWNLINK_LOGE(...) do {} while (0)
+#endif
 
 /* ══════════════════════════════════════════════════════════════
  *  ABP CREDENTIALS
@@ -164,6 +175,88 @@ static inline bool elec_present(void) {
     return (atm_voltage_a > 50.0f || atm_voltage_b > 50.0f || atm_voltage_c > 50.0f);
 }
 
+#ifdef CONFIG_LORAWAN_DOWNLINK_LOGS
+static const char *lorawan_downlink_command_name(uint8_t cmd) {
+    switch (cmd) {
+    case 0x01: return "setRelay";
+    case 0x02: return "setRelay2";
+    case 0x03: return "clearOverride";
+    case 0x04: return "rpcCommand";
+    case 0x05: return "runFor";
+    case 0x06: return "stopMotor";
+    case 0x07: return "toggleMotor";
+    case 0x08: return "scheduleMotor";
+    case 0x09: return "getMotorStatus";
+    case 0x0A: return "motorOn";
+    case 0x0B: return "motorOff";
+    case 0x0E: return "addSchedule";
+    case 0x0F: return "clearAllSchedules";
+    case 0x10: return "listSchedules";
+    case 0x31: return "relay1PulseOn";
+    case 0x32: return "relay2PulseOn";
+    case 0x33: return "maintenanceStarted";
+    case 0x34: return "maintenanceCompleted";
+    default: return "unknown";
+    }
+}
+
+static void lorawan_log_raw_downlink(const uint8_t *buffer, uint8_t size) {
+    char hex[3 * UINT8_MAX + 1];
+    for (uint8_t i = 0; i < size; i++) {
+        size_t offset = (size_t)i * 3;
+        snprintf(hex + offset, sizeof(hex) - offset, "%02X%s",
+                 buffer[i], (i + 1 < size) ? " " : "");
+    }
+    if (size == 0) hex[0] = '\0';
+    DOWNLINK_LOGI("DOWNLINK RAW (%u bytes): %s", size, hex);
+}
+
+static void lorawan_log_decoded_downlink(uint8_t port, const uint8_t *buffer, uint8_t size) {
+    if (port == 1 && size > 0) {
+        uint8_t cmd = buffer[0];
+        if ((cmd == 0x01 || cmd == 0x02) && size >= 2) {
+            DOWNLINK_LOGI("DOWNLINK DECODED: %s (0x%02X), state=%s",
+                     lorawan_downlink_command_name(cmd), cmd, buffer[1] ? "ON" : "OFF");
+        } else if (cmd == 0x07) {
+            DOWNLINK_LOGI("DOWNLINK DECODED: %s (0x%02X), requested_state=%s",
+                     lorawan_downlink_command_name(cmd), cmd,
+                     motor_toggle_state ? "OFF" : "ON");
+        } else if (cmd == 0x04) {
+            uint32_t seconds = 0;
+            if (size >= 5)      seconds = ((uint32_t)buffer[1] << 24) | ((uint32_t)buffer[2] << 16) | ((uint32_t)buffer[3] << 8) | buffer[4];
+            else if (size >= 3) seconds = ((uint32_t)buffer[1] << 8) | buffer[2];
+            else if (size >= 2) seconds = buffer[1];
+            DOWNLINK_LOGI("DOWNLINK DECODED: rpcCommand motor_timer=%lu seconds",
+                     (unsigned long)seconds);
+        } else if (cmd == 0x05 && size >= 3) {
+            uint32_t minutes = ((uint32_t)buffer[1] << 8) | buffer[2];
+            uint32_t seconds = (size >= 4) ? buffer[3] : 0;
+            DOWNLINK_LOGI("DOWNLINK DECODED: runFor minutes=%lu seconds=%lu",
+                     (unsigned long)minutes, (unsigned long)seconds);
+        } else if (cmd == 0x08 && size >= 9) {
+            uint32_t start = ((uint32_t)buffer[1] << 24) | ((uint32_t)buffer[2] << 16) |
+                             ((uint32_t)buffer[3] << 8) | buffer[4];
+            uint32_t duration = ((uint32_t)buffer[5] << 24) | ((uint32_t)buffer[6] << 16) |
+                                ((uint32_t)buffer[7] << 8) | buffer[8];
+            DOWNLINK_LOGI("DOWNLINK DECODED: scheduleMotor start=%lu duration=%lu seconds",
+                     (unsigned long)start, (unsigned long)duration);
+        } else {
+            DOWNLINK_LOGI("DOWNLINK DECODED: port=%u command=%s (0x%02X), %u bytes",
+                     port, lorawan_downlink_command_name(cmd), cmd, size);
+        }
+    } else if (port == 2 && size >= 2) {
+        DOWNLINK_LOGI("DOWNLINK DECODED: port=2 relay1=%s relay2=%s",
+                 buffer[0] ? "ON" : "OFF", buffer[1] ? "ON" : "OFF");
+    } else if (port == 2 && size == 1) {
+        DOWNLINK_LOGI("DOWNLINK DECODED: port=2 single-byte relay2=%s",
+                 buffer[0] ? "ON" : "OFF");
+    } else {
+        DOWNLINK_LOGI("DOWNLINK DECODED: port=%u, %u bytes (unsupported or incomplete command)",
+                 port, size);
+    }
+}
+#endif
+
 /* Gateway time-sync tracking */
 #define LORAWAN_TIME_SYNC_INTERVAL_SEC   (24*60*60)
 #define LORAWAN_TIME_SYNC_MAX_RETRIES    10
@@ -181,9 +274,9 @@ static void lorawan_queue_cmd_response_internal(const char *json, uint8_t sends,
     if (sends > LORAWAN_ACK_SENDS_PER_ENTRY) sends = LORAWAN_ACK_SENDS_PER_ENTRY;
 
     if (lorawan_cmd_queue_count >= LORAWAN_CMD_RESPONSE_QUEUE_SIZE) {
-        ESP_LOGE(TAG_LORA, "ACK QUEUE FULL (%d/%d) — dropping %s",
-                 lorawan_cmd_queue_count, LORAWAN_CMD_RESPONSE_QUEUE_SIZE,
-                 priority ? "newest" : "oldest");
+        DOWNLINK_LOGE("ACK QUEUE FULL (%d/%d) — dropping %s",
+                      lorawan_cmd_queue_count, LORAWAN_CMD_RESPONSE_QUEUE_SIZE,
+                      priority ? "newest" : "oldest");
         if (priority) {
             lorawan_cmd_queue_head = (lorawan_cmd_queue_head + LORAWAN_CMD_RESPONSE_QUEUE_SIZE - 1) % LORAWAN_CMD_RESPONSE_QUEUE_SIZE;
         } else {
@@ -224,9 +317,9 @@ static void lorawan_queue_cmd_response_internal(const char *json, uint8_t sends,
         lorawan_cmd_response_last_retry_time = 0;
         lorawan_cmd_response_retry_count = 0;
     }
-    ESP_LOGW(TAG_LORA, LOG_UL "⬆ Queued %sACK (%d bytes, queue %d/%d): %.*s" LOG_RST,
-             priority ? "PRIORITY " : "",
-             (int)len, lorawan_cmd_queue_count, LORAWAN_CMD_RESPONSE_QUEUE_SIZE, (int)len, json);
+    DOWNLINK_LOGW(LOG_UL "⬆ LoRaWAN RESPONSE queued (%sACK, %d bytes, queue %d/%d): %.*s" LOG_RST,
+                  priority ? "PRIORITY " : "",
+                  (int)len, lorawan_cmd_queue_count, LORAWAN_CMD_RESPONSE_QUEUE_SIZE, (int)len, json);
 
     /* Guarantee fresh regular telemetry uplinks follow EVERY acknowledgment,
      * so the dashboard always receives updated sensor data right after any ACK
@@ -346,9 +439,18 @@ static void LoRaWAN_McpsIndication(McpsIndication_t *ind) {
     /* Magenta flash on any downlink */
     led_event_flash(50, 0, 50, 1500);
 
+#ifdef CONFIG_LORAWAN_DOWNLINK_LOGS
     const char *rxs = (ind->RxSlot == 0) ? "RX1" : (ind->RxSlot == 1) ? "RX2" : "RXC";
-    ESP_LOGW(TAG_LORA, LOG_DL "⬇ DOWNLINK #%lu  Port:%d  %d bytes  RSSI:%d  Slot:%s" LOG_RST,
-             LoRaWANDownlinkCounter, ind->Port, ind->BufferSize, ind->Rssi, rxs);
+#endif
+    DOWNLINK_LOGW(LOG_DL "⬇ DOWNLINK #%lu  Port:%d  %d bytes  RSSI:%d  Slot:%s" LOG_RST,
+                  LoRaWANDownlinkCounter, ind->Port, ind->BufferSize, ind->Rssi, rxs);
+
+#ifdef CONFIG_LORAWAN_DOWNLINK_LOGS
+    if (ind->BufferSize > 0 && ind->Buffer) {
+        lorawan_log_raw_downlink(ind->Buffer, ind->BufferSize);
+        lorawan_log_decoded_downlink(ind->Port, ind->Buffer, ind->BufferSize);
+    }
+#endif
 
     if (ind->BufferSize == 0 || !ind->Buffer) return;
 
@@ -376,6 +478,7 @@ static void LoRaWAN_McpsIndication(McpsIndication_t *ind) {
             g_remote_intent_on  = st;   /* sticky user intent — survives fault handlers */
             unauthorized_load_detected = false;
             g_relay_override = true; g_relay_override_state = st;
+            DOWNLINK_LOGI("DOWNLINK ACTION: setting motor relay %s", st ? "ON" : "OFF");
             relay_write(st); relay1_state = st;
             char r[160]; snprintf(r,sizeof(r),
                 "{\"rwDevButton\":%d,\"active\":%s,\"electricity\":%s,\"status_run\":%s,\"motor_state\":\"%s\"}",
@@ -391,6 +494,7 @@ static void LoRaWAN_McpsIndication(McpsIndication_t *ind) {
             bool st = (buf[1] != 0);
             if (st) {
                 if (!is_voltage_within_limits()) {
+                    DOWNLINK_LOGW("DOWNLINK ACTION: relay2 ON rejected by voltage limits");
                     char r[288]; snprintf(r,sizeof(r),
                         "{\"rwDevButton\":1,\"status_run\":false,\"voltage_blocked\":true,"
                         "\"over_lim\":%.1f,\"under_lim\":%.1f,"
@@ -408,6 +512,7 @@ static void LoRaWAN_McpsIndication(McpsIndication_t *ind) {
                 relay2_state = true; relay2_write(true);
                 if (!relay2_timer) relay2_timer = xTimerCreate("relay2",pdMS_TO_TICKS(30000),pdFALSE,NULL,relay2_timer_cb_fn);
                 if (relay2_timer) { xTimerStop(relay2_timer,0); xTimerChangePeriod(relay2_timer,pdMS_TO_TICKS(30000),0); xTimerStart(relay2_timer,0); }
+                DOWNLINK_LOGI("DOWNLINK ACTION: relay2 ON for 30 seconds");
                 { char _r[128]; snprintf(_r,sizeof(_r),"{\"rwDevButton\":1,\"active\":true,\"electricity\":%s,\"status_run\":true,\"motor_state\":\"on\"}",elec_present()?"true":"false"); lorawan_queue_priority_cmd_response_with_sends(_r,2); }
                 lorawan_force_immediate_telemetry();
             } else {
@@ -417,6 +522,7 @@ static void LoRaWAN_McpsIndication(McpsIndication_t *ind) {
                 g_remote_intent_on  = false;
                 unauthorized_load_detected = false;
                 if (relay2_timer) xTimerStop(relay2_timer,0);
+                DOWNLINK_LOGI("DOWNLINK ACTION: relay2 OFF");
                 relay2_state = false; relay2_write(false);
                 { char _r[128]; snprintf(_r,sizeof(_r),"{\"rwDevButton\":2,\"active\":false,\"electricity\":%s,\"status_run\":false,\"motor_state\":\"off\"}",elec_present()?"true":"false"); lorawan_queue_priority_cmd_response_with_sends(_r,2); }
                 lorawan_force_immediate_telemetry();
@@ -425,7 +531,10 @@ static void LoRaWAN_McpsIndication(McpsIndication_t *ind) {
         }
 
         /* 0x03  clearOverride */
-        case 0x03: g_relay_override = false; break;
+        case 0x03:
+            g_relay_override = false;
+            DOWNLINK_LOGI("DOWNLINK ACTION: cleared relay override");
+            break;
 
         /* 0x04  rpcCommand (variable-length seconds) */
         case 0x04: {
@@ -433,7 +542,10 @@ static void LoRaWAN_McpsIndication(McpsIndication_t *ind) {
             if (len >= 5)      d = ((uint32_t)buf[1]<<24)|((uint32_t)buf[2]<<16)|((uint32_t)buf[3]<<8)|buf[4];
             else if (len >= 3) d = ((uint32_t)buf[1]<<8)|buf[2];
             else if (len >= 2) d = buf[1];
-            if (d > 0) motor_start_auto_timer(d);
+            if (d > 0) {
+                DOWNLINK_LOGI("DOWNLINK ACTION: starting motor timer for %lu seconds", (unsigned long)d);
+                motor_start_auto_timer(d);
+            }
             break;
         }
 
@@ -443,18 +555,25 @@ static void LoRaWAN_McpsIndication(McpsIndication_t *ind) {
             uint32_t m = ((uint32_t)buf[1]<<8)|buf[2];
             uint32_t s = (len >= 4) ? buf[3] : 0;
             uint32_t t = m*60+s;
-            if (t > 0) motor_start_auto_timer(t);
+            if (t > 0) {
+                DOWNLINK_LOGI("DOWNLINK ACTION: starting motor timer for %lu seconds", (unsigned long)t);
+                motor_start_auto_timer(t);
+            }
             break;
         }
 
         /* 0x06  stopMotor */
-        case 0x06: motor_stop_auto_timer(); break;
+        case 0x06:
+            DOWNLINK_LOGI("DOWNLINK ACTION: stopping motor timer");
+            motor_stop_auto_timer();
+            break;
 
         /* 0x07  rwDevButton TOGGLE */
         case 0x07: {
             if (!motor_toggle_state) {
                 /* TOGGLE ON */
                 if (!is_voltage_within_limits()) {
+                    DOWNLINK_LOGW("DOWNLINK ACTION: motor ON rejected by voltage limits");
                     char r[288]; snprintf(r,sizeof(r),
                         "{\"rwDevButton\":1,\"status_run\":false,\"voltage_blocked\":true,"
                         "\"over_lim\":%.1f,\"under_lim\":%.1f,"
@@ -464,6 +583,7 @@ static void LoRaWAN_McpsIndication(McpsIndication_t *ind) {
                     lorawan_queue_cmd_response(r);
                     break;
                 }
+                DOWNLINK_LOGI("DOWNLINK ACTION: toggle resolved to motor ON");
                 motor_toggle_state = true;
                 g_remote_intent_on  = true;
                 unauthorized_load_detected = false;
@@ -478,6 +598,7 @@ static void LoRaWAN_McpsIndication(McpsIndication_t *ind) {
                 lorawan_force_immediate_telemetry();
             } else {
                 /* TOGGLE OFF */
+                DOWNLINK_LOGI("DOWNLINK ACTION: toggle resolved to motor OFF");
                 g_remote_cmd_lock_until_ms = esp_timer_get_time()/1000 + REMOTE_CMD_LOCK_MS;
                 lorawan_set_remote_pending(false);
                 motor_toggle_state = false;
@@ -504,7 +625,11 @@ static void LoRaWAN_McpsIndication(McpsIndication_t *ind) {
             if (len < 9) break;
             int64_t  st = ((int64_t)buf[1]<<24)|((int64_t)buf[2]<<16)|((int64_t)buf[3]<<8)|buf[4];
             uint32_t du = ((uint32_t)buf[5]<<24)|((uint32_t)buf[6]<<16)|((uint32_t)buf[7]<<8)|buf[8];
-            if (st > 0 && du > 0) motor_handle_schedule_rpc(st, du);
+            if (st > 0 && du > 0) {
+                DOWNLINK_LOGI("DOWNLINK ACTION: scheduling motor start=%lld duration=%lu seconds",
+                              (long long)st, (unsigned long)du);
+                motor_handle_schedule_rpc(st, du);
+            }
             break;
         }
 
@@ -518,6 +643,7 @@ static void LoRaWAN_McpsIndication(McpsIndication_t *ind) {
         /* 0x0A  Motor ON (explicit) */
         case 0x0A: {
             if (!is_voltage_within_limits()) {
+                DOWNLINK_LOGW("DOWNLINK ACTION: motor ON rejected by voltage limits");
                 char r[288]; snprintf(r,sizeof(r),
                     "{\"rwDevButton\":1,\"status_run\":false,\"voltage_blocked\":true,"
                     "\"over_lim\":%.1f,\"under_lim\":%.1f,"
@@ -527,6 +653,7 @@ static void LoRaWAN_McpsIndication(McpsIndication_t *ind) {
                 lorawan_queue_cmd_response(r);
                 break;
             }
+            DOWNLINK_LOGI("DOWNLINK ACTION: turning motor ON");
             motor_toggle_state = true;
             g_remote_intent_on  = true;
             unauthorized_load_detected = false;
@@ -546,6 +673,7 @@ static void LoRaWAN_McpsIndication(McpsIndication_t *ind) {
 
         /* 0x0B  Motor OFF (explicit) */
         case 0x0B: {
+            DOWNLINK_LOGI("DOWNLINK ACTION: turning motor OFF");
             g_remote_cmd_lock_until_ms = esp_timer_get_time()/1000 + REMOTE_CMD_LOCK_MS;
             lorawan_set_remote_pending(false);
             motor_toggle_state = false;
@@ -627,6 +755,7 @@ static void LoRaWAN_McpsIndication(McpsIndication_t *ind) {
 
         /* 0x31 '1'  Relay1 pulse ON 0.5s */
         case 0x31: {
+            DOWNLINK_LOGI("DOWNLINK ACTION: pulsing relay1 ON for 500 ms");
             relay1_state = true; relay_write(true);
             /* Remote ON: arm CT-confirmation window + sticky intent so the
              * current rise 20-30 s later is confirmed as remote, never manual. */
@@ -643,6 +772,7 @@ static void LoRaWAN_McpsIndication(McpsIndication_t *ind) {
 
         /* 0x32 '2'  Relay2 pulse ON 0.5s */
         case 0x32: {
+            DOWNLINK_LOGI("DOWNLINK ACTION: pulsing relay2 ON for 500 ms");
             relay2_state = true; relay2_write(true);
             /* Remote OFF: arm CT falling-edge confirmation + clear intent so the
              * current decay is confirmed as remote, never misread as manual OFF. */
@@ -660,6 +790,7 @@ static void LoRaWAN_McpsIndication(McpsIndication_t *ind) {
 
         /* 0x33  Maintenance started — set maintenance mode flag and notify ThingsBoard */
         case 0x33: {
+            DOWNLINK_LOGI("DOWNLINK ACTION: enabling maintenance mode and holding motor OFF relay");
             g_maintenance_mode = true;
             /* Hold motor OFF relay ON during maintenance until cleared */
             relay2_state = true;
@@ -673,6 +804,7 @@ static void LoRaWAN_McpsIndication(McpsIndication_t *ind) {
 
         /* 0x34  Maintenance completed — clear maintenance mode flag and notify ThingsBoard */
         case 0x34: {
+            DOWNLINK_LOGI("DOWNLINK ACTION: disabling maintenance mode and releasing motor OFF relay");
             g_maintenance_mode = false;
             /* Release motor OFF relay when maintenance ends */
             relay2_state = false;
@@ -697,6 +829,8 @@ static void LoRaWAN_McpsIndication(McpsIndication_t *ind) {
 
         if (len >= 2) {
             bool r1 = (buf[0] != 0); bool r2 = (buf[1] != 0);
+            DOWNLINK_LOGI("DOWNLINK ACTION: port 2 relay1=%s relay2=%s",
+                          r1 ? "ON" : "OFF", r2 ? "ON" : "OFF");
             g_relay_override = true; g_relay_override_state = r1;
             relay_write(r1); relay1_state = r1;
             relay2_state = r2; relay2_write(r2);
@@ -722,6 +856,7 @@ static void LoRaWAN_McpsIndication(McpsIndication_t *ind) {
             lorawan_queue_cmd_response_with_sends(r, 2);
         } else if (len == 1) {
             bool r2 = (buf[0] != 0);
+            DOWNLINK_LOGI("DOWNLINK ACTION: port 2 relay2=%s", r2 ? "ON" : "OFF");
             relay2_state = r2; relay2_write(r2);
             /* Single-byte form drives the OFF-pulse relay only — remote OFF. */
             if (r2) {
